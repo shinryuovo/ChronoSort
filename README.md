@@ -1,11 +1,11 @@
-# 归序 · ChronoSort（iCloud Photos Sort Fix）
+# 归序 · ChronoSort（`icloud-photos-sort-fix`）
 
-[English README](README.en.md) · [macOS 客户端下载（Releases）](https://github.com/shinryuovo/icloud-photos-sort-fix/releases)
+[English README](README.en.md) · [macOS 客户端下载（Releases）](https://github.com/shinryuovo/ChronoSort/releases) · [更新日志](CHANGELOG.md)
 
 解决换机或批量导入照片后，**iPhone 系统图库「添加日期」以及微信、抖音等第三方 App 默认「最近项目」选图按导入日期混排、旧图扎堆错乱**的问题。
 
 提供两种使用方式（功能完全一致，均零第三方依赖、完全本地运行）：
-- **方式一：macOS 原生图形客户端「归序（ChronoSort）」**（推荐）— 纯 SwiftUI 原生界面、5 步引导、自带苹果风格图标，可在 [Releases](https://github.com/shinryuovo/icloud-photos-sort-fix/releases) 下载 `.dmg` / `.zip`，或进入 [`macos-app/`](macos-app/README.md) 本地编译。
+- **方式一：macOS 原生图形客户端「归序（ChronoSort）」**（推荐）— 纯 SwiftUI 原生界面、5 步流程与左下角独立存档恢复，可在 [Releases](https://github.com/shinryuovo/ChronoSort/releases) 下载 `.dmg` / `.zip`，或进入 [`macos-app/`](macos-app/README.md) 本地编译。
 - **方式二：Python 命令行工具（CLI）**— 适合习惯终端排查与脚本审计的进阶用户（见下方命令行说明）。
 
 > **说明**：因为依赖 macOS 原生 Photos 数据库与 PhotoKit 框架，仅支持 **macOS + iPhone（开启 iCloud 照片）**，不支持 Windows。
