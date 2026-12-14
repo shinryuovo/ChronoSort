@@ -1,0 +1,25 @@
+# Local runtime state & private library snapshots (NEVER commit!)
+.state/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.photoslibrary/
+*.tsv
+*.log
+*.png
+*.jpg
+*.jpeg
+*.heic
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# macOS
+.DS_Store
