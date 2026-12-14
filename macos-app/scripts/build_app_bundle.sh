@@ -13,9 +13,7 @@ RESOURCES_DIR="$CONTENTS/Resources"
 echo "[1/4] Building release binary with SwiftPM..."
 cd "$ROOT_DIR"
 SWIFT_FLAGS=(${=SWIFT_BUILD_FLAGS:-})
-swift build -c release \
-  -Xswiftc -file-prefix-map -Xswiftc "$ROOT_DIR=." \
-  "${SWIFT_FLAGS[@]}"
+swift build -c release "${SWIFT_FLAGS[@]}"
 
 BIN_PATH="$(swift build -c release "${SWIFT_FLAGS[@]}" --show-bin-path)/${EXEC_NAME}"
 if [[ ! -f "$BIN_PATH" ]]; then
@@ -33,7 +31,6 @@ echo "[3/4] Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE" "$BUILD_DIR/PhotosSortFix.app"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$EXEC_NAME"
-strip -x "$MACOS_DIR/$EXEC_NAME" || true
 chmod +x "$MACOS_DIR/$EXEC_NAME"
 cp "$ROOT_DIR/Assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 
@@ -59,9 +56,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.3.0</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>

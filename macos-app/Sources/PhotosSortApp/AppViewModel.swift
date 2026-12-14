@@ -11,16 +11,26 @@ enum WizardStep: Int, CaseIterable, Identifiable, Hashable {
     case safetyGate = 2
     case execution = 3
     case verification = 4
+    case archives = 5
 
     var id: Int { rawValue }
 
+    static let workflowSteps: [WizardStep] = [
+        .environment,
+        .diagnosis,
+        .safetyGate,
+        .execution,
+        .verification
+    ]
+
     var title: String {
         switch self {
-        case .environment: return "准备与权限"
+        case .environment: return "权限检查"
         case .diagnosis: return "检查乱序"
         case .safetyGate: return "备份确认"
         case .execution: return "开始修复"
         case .verification: return "确认效果"
+        case .archives: return "存档恢复"
         }
     }
 
@@ -31,33 +41,14 @@ enum WizardStep: Int, CaseIterable, Identifiable, Hashable {
         case .safetyGate: return "externaldrive.badge.checkmark"
         case .execution: return "clock.arrow.circlepath"
         case .verification: return "iphone.and.arrow.forward"
+        case .archives: return "archivebox"
         }
     }
+}
 
-    var subtitle: String {
-        switch self {
-        case .environment: return "打开权限并检查图库"
-        case .diagnosis: return "看看哪些照片排乱了"
-        case .safetyGate: return "先备份，再动手"
-        case .execution: return "先试 1 张，再批量修"
-        case .verification: return "核对手机和微信、抖音"
-        }
-    }
-
-    var pageDescription: String {
-        switch self {
-        case .environment:
-            return "所有操作都在你自己的 Mac 上完成，不会把任何照片传给第三方。开工前，先确认下面几项都准备好了。"
-        case .diagnosis:
-            return "这一步只看不改，不会动你的任何照片。先看看相册里到底有多少张照片排乱了，再挑 1 张最明显的老照片用来试修。"
-        case .safetyGate:
-            return "调整相册的添加日期要改到系统底层的照片数据库，这不是苹果官方提供的功能。动手前请先确认下面 3 件事。"
-        case .execution:
-            return "为了稳妥，按顺序分两步来：先拿 1 张老照片试通并去手机上确认归位，再一口气把剩下的分批修完。"
-        case .verification:
-            return "Mac 显示传完了不代表手机已经刷新，建议把下面 4 个地方都看一眼，确认全都没问题就算大功告成。"
-        }
-    }
+struct ScrollTarget: Equatable {
+    let id: String
+    let token = UUID()
 }
 
 struct LogLine: Identifiable, Sendable {
@@ -77,16 +68,23 @@ final class AppViewModel: ObservableObject {
     @AppStorage("libraryPath") var libraryPath: String = LibraryPaths.defaultLibraryURL.path
     @AppStorage("batchSize") var batchSize: Int = 20
     @AppStorage("syncTimeoutSeconds") var syncTimeoutSeconds: Int = 360
+    @AppStorage("ignoreSmallMisalignment") var ignoreSmallMisalignment: Bool = false
+    @AppStorage("misalignmentToleranceSeconds") var misalignmentToleranceSeconds: Double = 0.1
 
     // MARK: - Navigation & Status
     @Published var selectedStep: WizardStep = .environment {
         didSet {
-            // Clear stale transient banners when switching pages
             if oldValue != selectedStep {
                 bannerError = nil
                 bannerSuccess = nil
+                scrollTarget = ScrollTarget(id: "page-top")
             }
         }
+    }
+    @Published var scrollTarget: ScrollTarget?
+
+    func scrollTo(_ id: String) {
+        scrollTarget = ScrollTarget(id: id)
     }
     @Published var hasFullDiskAccess: Bool = false
     @Published var photosAuth: PhotoKitAuthState = .notDetermined
@@ -109,8 +107,7 @@ final class AppViewModel: ObservableObject {
     @Published var probeSyncedOnMac: Bool = false
     @Published var probeVerifiedOnIPhone: Bool = false
 
-    // Step 4 Verification checklist
-    @Published var verifiedMacQueuesZero: Bool = false
+    // Step 4 Verification checklist (phone / 3rd-party manual checks only)
     @Published var verifiedIPhoneDateAdded: Bool = false
     @Published var verifiedWeChatRecents: Bool = false
     @Published var verifiedDouyinRecents: Bool = false
@@ -123,6 +120,12 @@ final class AppViewModel: ObservableObject {
     @Published var bannerError: String?
     @Published var bannerSuccess: String?
     @Published var logs: [LogLine] = []
+
+    // Archives & System library verification
+    @Published var archives: [LibraryArchiveSummary] = []
+    @Published var selectedArchiveID: String?
+    @Published var selectedArchiveDiff: ArchiveDiffSummary?
+    @Published var detectedSystemLibraryPath: String?
 
     private let photoKit: PhotoKitControlling = NativePhotoKitBridge()
     private var orchestrator: SyncOrchestrator?
@@ -155,8 +158,33 @@ final class AppViewModel: ObservableObject {
         PhotosAuditEngine(paths: paths)
     }
 
+    var effectiveMisalignmentTolerance: TimeInterval {
+        guard ignoreSmallMisalignment else { return 1e-9 }
+        return max(1e-9, misalignmentToleranceSeconds)
+    }
+
+    var formattedToleranceSummary: String {
+        guard ignoreSmallMisalignment else { return "严格模式（不忽略）" }
+        return "忽略 < \(CoreDataTime.formatThreshold(effectiveMisalignmentTolerance))"
+    }
+
     var isEnvironmentReadyForRead: Bool {
         hasFullDiskAccess && hasCloudDB && (report?.schemaCompatible ?? false)
+    }
+
+    var isLibraryMatchingSystemLibrary: Bool {
+        guard let sysPath = detectedSystemLibraryPath else { return true }
+        let selected = paths.libraryURL.standardizedFileURL.path
+        return selected == sysPath
+    }
+
+    var hasPendingCloudQueues: Bool {
+        (report?.queues.total ?? 0) > 0
+    }
+
+    var selectedArchive: LibraryArchiveSummary? {
+        guard let id = selectedArchiveID else { return archives.first }
+        return archives.first(where: { $0.id == id }) ?? archives.first
     }
 
     var isSafetyGatePassed: Bool {
@@ -174,12 +202,125 @@ final class AppViewModel: ObservableObject {
             && report.pendingRecoveryCount == 0
     }
 
+    var isRepairFlowCompleted: Bool {
+        guard let report, !isRunningSync else { return false }
+        return isEnvironmentReadyForRead
+            && photosAuth == .authorized
+            && isLibraryMatchingSystemLibrary
+            && report.localMisalignedCount == 0
+            && report.cloudCacheMismatchedCount == 0
+            && report.pendingRecoveryCount == 0
+            && report.queues.total == 0
+    }
+
+    var isMacAutoVerificationPassed: Bool {
+        guard let report, isRepairFlowCompleted else { return false }
+        if let base = report.baselineSummary {
+            return base.captureChangedCount == 0 && base.localFavoriteDiffCount == 0
+        }
+        return true
+    }
+
+    var isAllVerificationConfirmed: Bool {
+        isMacAutoVerificationPassed
+            && verifiedIPhoneDateAdded
+            && verifiedWeChatRecents
+            && verifiedDouyinRecents
+    }
+
     var selectedProbeAsset: AssetRow? {
         if let active = activeProbeAsset {
             return active
         }
-        guard let uuid = selectedProbeUUID else { return report?.probeCandidates.first }
-        return report?.probeCandidates.first(where: { $0.uuid == uuid }) ?? report?.probeCandidates.first
+        if let uuid = selectedProbeUUID {
+            if let found = report?.probeCandidates.first(where: { $0.uuid == uuid }) {
+                return found
+            }
+            if let found = report?.issueItems.first(where: { $0.asset.uuid == uuid }) {
+                return found.asset
+            }
+        }
+        return report?.probeCandidates.first
+            ?? report?.issueItems.first(where: { $0.localMisaligned && $0.asset.cloudGUID != nil })?.asset
+            ?? report?.issueItems.first(where: { $0.cloudMismatched && $0.asset.cloudGUID != nil })?.asset
+    }
+
+    /// True if the selected probe photo's local added date is already aligned with its capture date
+    /// (either during this session or from a previous session before restart).
+    var isSelectedProbeLocallyAligned: Bool {
+        if probeAligned { return true }
+        guard let probe = selectedProbeAsset else { return false }
+        return probe.isLocallyAligned(tolerance: effectiveMisalignmentTolerance)
+    }
+
+    /// True if the selected probe photo's cloud date is already confirmed aligned in cloudCache.
+    var isSelectedProbeCloudSynced: Bool {
+        if probeSyncedOnMac { return true }
+        guard let probe = selectedProbeAsset, isSelectedProbeLocallyAligned else { return false }
+        if let issue = report?.issueItems.first(where: { $0.asset.uuid == probe.uuid }) {
+            return !issue.cloudMismatched
+        }
+        return report != nil
+    }
+
+    /// Returns the original wrong added date for the probe (even after local SQLite alignment,
+    /// falling back to cloudDateAdded from issueItems if available).
+    func displayWrongAddedDate(for asset: AssetRow) -> Double? {
+        if !asset.isLocallyAligned(tolerance: effectiveMisalignmentTolerance), let added = asset.dateAdded {
+            return added
+        }
+        if let issue = report?.issueItems.first(where: { $0.asset.uuid == asset.uuid }),
+           let cloudAdded = issue.cloudDateAdded {
+            return cloudAdded
+        }
+        return asset.dateAdded
+    }
+
+    /// Candidate list for the visual probe photo picker (cross-year candidates first, then remaining misaligned items).
+    var probeCandidatesForPicker: [AssetRow] {
+        guard let report else { return [] }
+        var seen: Set<String> = []
+        var list: [AssetRow] = []
+        for item in report.probeCandidates {
+            if seen.insert(item.uuid).inserted {
+                list.append(item)
+            }
+        }
+        for issue in report.issueItems where issue.localMisaligned && issue.asset.cloudGUID != nil {
+            if seen.insert(issue.asset.uuid).inserted {
+                list.append(issue.asset)
+            }
+            if list.count >= 40 { break }
+        }
+        if list.isEmpty {
+            for issue in report.issueItems where issue.cloudMismatched && issue.asset.cloudGUID != nil {
+                if seen.insert(issue.asset.uuid).inserted {
+                    list.append(issue.asset)
+                }
+                if list.count >= 24 { break }
+            }
+        }
+        return list
+    }
+
+    /// Next photos waiting for batch alignment or cloud sync, shown as a visual preview strip.
+    var upcomingBatchIssueItems: [AssetIssueItem] {
+        guard let report else { return [] }
+        let localFirst = report.issueItems.filter { $0.localMisaligned }
+        if !localFirst.isEmpty {
+            return Array(localFirst.prefix(24))
+        }
+        return Array(report.issueItems.filter { $0.cloudMismatched }.prefix(24))
+    }
+
+    func assetRow(for uuid: String) -> AssetRow? {
+        if let active = activeProbeAsset, active.uuid == uuid {
+            return active
+        }
+        if let found = report?.issueItems.first(where: { $0.asset.uuid == uuid })?.asset {
+            return found
+        }
+        return report?.probeCandidates.first(where: { $0.uuid == uuid })
     }
 
     // MARK: - Logging
@@ -209,29 +350,39 @@ final class AppViewModel: ObservableObject {
         checkPhotosRunning()
         photosAuth = photoKit.authorizationState()
         hasCloudDB = FileManager.default.fileExists(atPath: paths.cloudDBURL.path)
+        detectedSystemLibraryPath = LibraryPaths.detectSystemPhotoLibraryURL()?.path
 
         let currentEngine = engine
+        let tolerance = effectiveMisalignmentTolerance
         do {
             let result = try await Task.detached(priority: .userInitiated) {
-                try currentEngine.inspect()
+                try currentEngine.inspect(misalignmentTolerance: tolerance)
             }.value
             report = result
             hasFullDiskAccess = true
 
             // Keep activeProbeAsset intact if user is mid-probe; otherwise default to top candidate.
             if activeProbeAsset == nil {
-                if selectedProbeUUID == nil || !(result.probeCandidates.contains { $0.uuid == selectedProbeUUID }) {
+                let validSelection = selectedProbeUUID.map { uuid in
+                    result.probeCandidates.contains { $0.uuid == uuid }
+                        || result.issueItems.contains { $0.asset.uuid == uuid && $0.localMisaligned }
+                } ?? false
+                if !validSelection {
                     selectedProbeUUID = result.probeCandidates.first?.uuid
+                        ?? result.issueItems.first(where: { $0.localMisaligned && $0.asset.cloudGUID != nil })?.asset.uuid
                 }
             }
 
+            let ignoredNote = result.ignoredSmallDiffCount > 0
+                ? "（已按阈值忽略 \(result.ignoredSmallDiffCount) 张微小偏差）"
+                : ""
             if result.pendingRecoveryCount > 0 {
                 appendLog("上次中途停下时还有 \(result.pendingRecoveryCount) 张照片的收藏红心没还原，请先点上方按钮恢复。", level: .warning)
             } else if result.localMisalignedCount == 0 && result.cloudCacheMismatchedCount == 0 {
-                appendLog("检查完成：共 \(result.totalActiveAssets) 张照片，顺序都已经对齐且同步完毕。", level: .success)
+                appendLog("检查完成：共 \(result.totalActiveAssets) 张照片，顺序都已经对齐且同步完毕\(ignoredNote)。", level: .success)
             } else {
                 appendLog(
-                    "检查完成：共 \(result.totalActiveAssets) 张照片，其中 \(result.localMisalignedCount) 张本地时间错位，\(result.cloudCacheMismatchedCount) 张待同步到 iCloud。",
+                    "检查完成：共 \(result.totalActiveAssets) 张照片，其中 \(result.localMisalignedCount) 张本地时间错位，\(result.cloudCacheMismatchedCount) 张待同步到 iCloud\(ignoredNote)。",
                     level: .success
                 )
             }
@@ -249,6 +400,13 @@ final class AppViewModel: ObservableObject {
             }).value {
                 inversionStats = stats
             }
+        }
+
+            await refreshArchives()
+        if !isRepairFlowCompleted {
+            verifiedIPhoneDateAdded = false
+            verifiedWeChatRecents = false
+            verifiedDouyinRecents = false
         }
     }
 
@@ -295,7 +453,19 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Phase A: Single-Photo Trial
 
+    private func verifySystemLibraryMatch() -> Bool {
+        if let sysPath = detectedSystemLibraryPath {
+            let selected = paths.libraryURL.standardizedFileURL.path
+            if selected != sysPath {
+                bannerError = PhotosSortError.libraryPathMismatch(selected: selected, system: sysPath).localizedDescription
+                return false
+            }
+        }
+        return true
+    }
+
     func alignSelectedProbe() async {
+        guard verifySystemLibraryMatch() else { return }
         guard isSafetyGatePassed else {
             bannerError = "请先在左侧「备份确认」页面勾完 3 项提醒。"
             return
@@ -316,14 +486,19 @@ final class AppViewModel: ObservableObject {
         defer { isBusy = false }
 
         let currentEngine = engine
+        let tolerance = effectiveMisalignmentTolerance
         do {
             let updated = try await Task.detached(priority: .userInitiated) {
-                try currentEngine.alignAddedDates(targetUUIDs: [probe.uuid], dryRun: false)
+                try currentEngine.alignAddedDates(
+                    targetUUIDs: [probe.uuid],
+                    dryRun: false,
+                    misalignmentTolerance: tolerance
+                )
             }.value
             activeProbeAsset = probe
             probeAligned = true
-            bannerSuccess = "这张照片的本地时间已改好（共更新 \(updated) 张）。接下来点「打开照片 App」，再点第 3 步让它传上 iCloud。"
-            appendLog("已修改 1 张试修照片的本地添加时间。", level: .success)
+            bannerSuccess = "已自动存档并更新 \(updated) 张本地时间，请打开「照片」后同步 iCloud。"
+            appendLog("已存档并修改 1 张试修照片的本地时间。", level: .success)
             await refreshAll()
         } catch {
             bannerError = error.localizedDescription
@@ -332,6 +507,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func syncSelectedProbe() async {
+        guard verifySystemLibraryMatch() else { return }
         guard let probe = selectedProbeAsset else {
             bannerError = "当前没有选中的试修照片。"
             return
@@ -341,12 +517,20 @@ final class AppViewModel: ObservableObject {
             bannerError = "请先点第 2 步打开「照片」App，等几秒后再触发同步。"
             return
         }
-        await runSyncFlow(limit: 1, batch: 1, restrictTo: [probe.uuid], markProbeSynced: true)
+        await runSyncFlow(
+            mode: .alignToCaptureDate,
+            archiveID: nil,
+            limit: 1,
+            batch: 1,
+            restrictTo: [probe.uuid],
+            markProbeSynced: true
+        )
     }
 
     // MARK: - Phase B: Full Align & Batch Sync
 
     func alignAllRemaining() async {
+        guard verifySystemLibraryMatch() else { return }
         guard canUnlockFullBatch else {
             bannerError = "请先用 1 张照片试通，并在 iPhone 上确认归位后再批量修。"
             return
@@ -363,12 +547,17 @@ final class AppViewModel: ObservableObject {
         defer { isBusy = false }
 
         let currentEngine = engine
+        let tolerance = effectiveMisalignmentTolerance
         do {
             let updated = try await Task.detached(priority: .userInitiated) {
-                try currentEngine.alignAddedDates(targetUUIDs: nil, dryRun: false)
+                try currentEngine.alignAddedDates(
+                    targetUUIDs: nil,
+                    dryRun: false,
+                    misalignmentTolerance: tolerance
+                )
             }.value
-            bannerSuccess = "剩下 \(updated) 张照片的本地时间已全部改好。现在打开「照片」App，再按批次同步上 iCloud 就行。"
-            appendLog("全部剩余 \(updated) 张照片的本地添加时间已修改完成。", level: .success)
+            bannerSuccess = "已自动存档并更新剩余 \(updated) 张本地时间，请打开「照片」分批同步。"
+            appendLog("已存档并修改剩余 \(updated) 张本地时间。", level: .success)
             await refreshAll()
         } catch {
             bannerError = error.localizedDescription
@@ -377,21 +566,257 @@ final class AppViewModel: ObservableObject {
     }
 
     func runPilotBatch() async {
+        guard verifySystemLibraryMatch() else { return }
         checkPhotosRunning()
         guard isPhotosAppRunning else {
             bannerError = "请先打开 Mac 上的「照片」App，再开始同步。"
             return
         }
-        await runSyncFlow(limit: 20, batch: min(20, max(1, batchSize)), restrictTo: nil, markProbeSynced: false)
+        await runSyncFlow(
+            mode: .alignToCaptureDate,
+            archiveID: nil,
+            limit: 20,
+            batch: min(20, max(1, batchSize)),
+            restrictTo: nil,
+            markProbeSynced: false
+        )
     }
 
     func runAllRemainingSync() async {
+        guard verifySystemLibraryMatch() else { return }
         checkPhotosRunning()
         guard isPhotosAppRunning else {
             bannerError = "请先打开 Mac 上的「照片」App，再开始同步。"
             return
         }
-        await runSyncFlow(limit: 0, batch: max(1, batchSize), restrictTo: nil, markProbeSynced: false)
+        await runSyncFlow(
+            mode: .alignToCaptureDate,
+            archiveID: nil,
+            limit: 0,
+            batch: max(1, batchSize),
+            restrictTo: nil,
+            markProbeSynced: false
+        )
+    }
+
+    // MARK: - Built-in Archives & Rollback
+
+    func refreshArchives() async {
+        let currentEngine = engine
+        let list = (try? await Task.detached(priority: .utility) {
+            try currentEngine.listArchives()
+        }.value) ?? []
+        archives = list
+
+        if let currentID = selectedArchiveID, list.contains(where: { $0.id == currentID }) {
+            await loadArchiveDiff(for: currentID)
+        } else if let firstID = list.first?.id {
+            selectedArchiveID = firstID
+            await loadArchiveDiff(for: firstID)
+        } else {
+            selectedArchiveID = nil
+            selectedArchiveDiff = nil
+        }
+    }
+
+    func selectArchive(_ id: String?) async {
+        selectedArchiveID = id
+        selectedArchiveDiff = nil
+        if let id {
+            await loadArchiveDiff(for: id)
+        }
+    }
+
+    private func loadArchiveDiff(for archiveID: String) async {
+        guard hasFullDiskAccess else {
+            selectedArchiveDiff = nil
+            return
+        }
+        let currentEngine = engine
+        let diff = try? await Task.detached(priority: .userInitiated) {
+            try currentEngine.previewRestore(archiveID: archiveID)
+        }.value
+        if selectedArchiveID == archiveID {
+            selectedArchiveDiff = diff
+        }
+    }
+
+    func createManualArchive() async {
+        isBusy = true
+        bannerError = nil
+        bannerSuccess = nil
+        defer { isBusy = false }
+
+        let currentEngine = engine
+        do {
+            let summary = try await Task.detached(priority: .userInitiated) {
+                try currentEngine.createArchive(
+                    note: "手动新建的本机加密排序存档（可在列表右侧随时修改名称）。",
+                    trigger: .manual
+                )
+            }.value
+            selectedArchiveID = summary.id
+            bannerSuccess = "已加密保存「\(summary.name)」（\(summary.assetCount) 张）。"
+            appendLog("新建存档「\(summary.name)」（\(summary.assetCount) 张）。", level: .success)
+            await refreshArchives()
+        } catch {
+            bannerError = "创建存档失败：\(error.localizedDescription)"
+            appendLog("创建存档失败：\(error.localizedDescription)", level: .error)
+        }
+    }
+
+    func renameArchive(id: String, newName: String) async {
+        bannerError = nil
+        bannerSuccess = nil
+        let currentEngine = engine
+        do {
+            let updated = try await Task.detached(priority: .userInitiated) {
+                try currentEngine.renameArchive(id: id, newName: newName)
+            }.value
+            bannerSuccess = "存档名称已修改为「\(updated.name)」。"
+            appendLog("已将存档重命名为「\(updated.name)」。", level: .info)
+            await refreshArchives()
+        } catch {
+            bannerError = "修改存档名失败：\(error.localizedDescription)"
+        }
+    }
+
+    func deleteArchive(id: String) async {
+        bannerError = nil
+        bannerSuccess = nil
+        let currentEngine = engine
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try currentEngine.deleteArchive(id: id)
+            }.value
+            if selectedArchiveID == id {
+                selectedArchiveID = nil
+                selectedArchiveDiff = nil
+            }
+            bannerSuccess = "已删除所选存档。"
+            await refreshArchives()
+        } catch {
+            bannerError = "删除存档失败：\(error.localizedDescription)"
+        }
+    }
+
+    func exportArchive(id: String, passphrase: String) {
+        guard let summary = archives.first(where: { $0.id == id }) else { return }
+        let panel = NSSavePanel()
+        panel.title = "导出加密存档（.csarchive）"
+        let baseName = PhotosAuditEngine.isValidArchiveName(summary.name)
+            ? summary.name
+            : engine.defaultArchiveName(for: summary.createdAt)
+        let safeFileName = baseName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: " ", with: "_")
+        panel.nameFieldStringValue = "\(safeFileName).csarchive"
+        if let customType = UTType(filenameExtension: "csarchive") {
+            panel.allowedContentTypes = [customType]
+        } else {
+            panel.allowedContentTypes = [.data]
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try engine.exportArchive(id: id, to: url, passphrase: passphrase)
+                bannerSuccess = "已加密导出到 \(url.lastPathComponent)，请牢记口令。"
+                appendLog("导出存档「\(url.lastPathComponent)」。", level: .success)
+            } catch {
+                bannerError = "导出存档失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func pickArchiveFileForImport() -> (url: URL, requirement: ArchiveImportRequirement)? {
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入的归序加密存档（.csarchive）"
+        var types: [UTType] = [.json, .data]
+        if let customType = UTType(filenameExtension: "csarchive") {
+            types.insert(customType, at: 0)
+        }
+        panel.allowedContentTypes = types
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            let requirement = try engine.inspectImportRequirement(at: url)
+            return (url, requirement)
+        } catch {
+            bannerError = "无法读取所选文件：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func importArchive(from url: URL, passphrase: String?) async {
+        isBusy = true
+        bannerError = nil
+        bannerSuccess = nil
+        defer { isBusy = false }
+
+        let currentEngine = engine
+        do {
+            let summary = try await Task.detached(priority: .userInitiated) {
+                try currentEngine.importArchive(from: url, passphrase: passphrase)
+            }.value
+            selectedArchiveID = summary.id
+            bannerSuccess = "已导入「\(summary.name)」（\(summary.assetCount) 张）。"
+            appendLog("导入存档「\(summary.name)」。", level: .success)
+            await refreshArchives()
+        } catch {
+            bannerError = "导入存档失败：\(error.localizedDescription)"
+        }
+    }
+
+    func restoreLocalFromArchive(id: String) async {
+        guard verifySystemLibraryMatch() else { return }
+        checkPhotosRunning()
+        guard !isPhotosAppRunning else {
+            bannerError = PhotosSortError.photosAppRunning.localizedDescription
+            return
+        }
+
+        isBusy = true
+        bannerError = nil
+        bannerSuccess = nil
+        defer { isBusy = false }
+
+        let currentEngine = engine
+        do {
+            let result = try await Task.detached(priority: .userInitiated) {
+                try currentEngine.restoreAddedDates(fromArchiveID: id, dryRun: false, requireEmptyQueues: true)
+            }.value
+            guard result.updatedCount > 0 else {
+                bannerSuccess = PhotosSortError.noRestorableAssets.localizedDescription
+                await refreshAll()
+                return
+            }
+            bannerSuccess = "已自动存档并恢复 \(result.updatedCount) 张本地时间（跳过 \(result.skippedMissingCount) 张），请打开「照片」同步回 iCloud。"
+            appendLog("从存档恢复 \(result.updatedCount) 张本地时间。", level: .success)
+            await refreshAll()
+        } catch {
+            bannerError = error.localizedDescription
+            appendLog("恢复本地添加日期失败：\(error.localizedDescription)", level: .error)
+        }
+    }
+
+    func syncRestoredArchiveToCloud(archiveID: String, limit: Int) async {
+        guard verifySystemLibraryMatch() else { return }
+        checkPhotosRunning()
+        guard isPhotosAppRunning else {
+            bannerError = "请先打开 Mac 上的「照片」App，再把恢复结果同步回 iCloud。"
+            return
+        }
+        let batch = limit > 0 ? min(limit, max(1, batchSize)) : max(1, batchSize)
+        await runSyncFlow(
+            mode: .restoreFromArchive,
+            archiveID: archiveID,
+            limit: limit,
+            batch: batch,
+            restrictTo: nil,
+            markProbeSynced: false
+        )
     }
 
     func recoverPendingBatch() async {
@@ -434,6 +859,8 @@ final class AppViewModel: ObservableObject {
     }
 
     private func runSyncFlow(
+        mode: SyncTargetMode,
+        archiveID: String?,
         limit: Int,
         batch: Int,
         restrictTo: Set<String>?,
@@ -451,6 +878,7 @@ final class AppViewModel: ObservableObject {
         let orch = SyncOrchestrator(engine: engine, photoKit: photoKit)
         orchestrator = orch
         let timeout = TimeInterval(syncTimeoutSeconds)
+        let tolerance = effectiveMisalignmentTolerance
 
         defer {
             isRunningSync = false
@@ -460,20 +888,25 @@ final class AppViewModel: ObservableObject {
 
         do {
             let count = try await orch.runSync(
+                mode: mode,
+                archiveID: archiveID,
                 limit: limit,
                 batchSize: batch,
                 restrictTo: restrictTo,
-                timeoutSeconds: timeout
+                timeoutSeconds: timeout,
+                misalignmentTolerance: tolerance
             ) { update in
                 Task { @MainActor [weak self] in
                     self?.liveUpdate = update
                 }
             }
-            if markProbeSynced {
+            if mode == .restoreFromArchive {
+                bannerSuccess = "已同步回 iCloud（\(count) 张），重启手机「照片」查看。"
+            } else if markProbeSynced {
                 probeSyncedOnMac = true
-                bannerSuccess = "这张试修照片已经传上 iCloud 且红心已还原。现在可以去 iPhone 上看看它有没有归位！"
+                bannerSuccess = "试修照片已同步上 iCloud，请到 iPhone 确认归位。"
             } else {
-                bannerSuccess = "本轮已完成并还原 \(count) 张照片。可以切到「确认效果」看看状态。"
+                bannerSuccess = "本轮已同步 \(count) 张。"
             }
             appendLog("本轮同步完成，共处理并还原 \(count) 张照片。", level: .success)
             await refreshAll()
@@ -503,7 +936,7 @@ final class AppViewModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url {
             do {
                 try text.write(to: url, atomically: true, encoding: .utf8)
-                bannerSuccess = "已导出排查记录，里面只含统计数字和系统版本，不含你的照片、路径或个人标识。"
+                bannerSuccess = "已导出脱敏排查记录。"
             } catch {
                 bannerError = "导出失败：\(error.localizedDescription)"
             }
@@ -514,7 +947,7 @@ final class AppViewModel: ObservableObject {
         do {
             try engine.clearTemporaryState()
             activeProbeAsset = nil
-            bannerSuccess = "本地临时记录已清理干净。"
+            bannerSuccess = "已清理临时断点记录（历史存档不受影响）。"
             Task { await refreshAll() }
         } catch {
             bannerError = "清理失败：\(error.localizedDescription)"

@@ -3,107 +3,180 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject private var vm: AppViewModel
+    @State private var showHelpPopover = false
 
     var body: some View {
         NavigationSplitView {
-            List(WizardStep.allCases, selection: $vm.selectedStep) { step in
-                HStack(spacing: 10) {
-                    Image(systemName: step.systemImage)
-                        .foregroundStyle(iconColor(for: step))
-                        .frame(width: 20)
-                    VStack(alignment: .leading, spacing: 2) {
+            VStack(spacing: 0) {
+                List(
+                    WizardStep.workflowSteps,
+                    selection: Binding<WizardStep?>(
+                        get: { vm.selectedStep == .archives ? nil : vm.selectedStep },
+                        set: { if let step = $0 { vm.selectedStep = step } }
+                    )
+                ) { step in
+                    HStack(spacing: 10) {
+                        Image(systemName: step.systemImage)
+                            .foregroundStyle(iconColor(for: step))
+                            .frame(width: 18)
                         Text(step.title)
                             .font(.body.weight(.medium))
-                        Text(step.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Spacer()
+                        statusBadge(for: step)
                     }
-                    Spacer()
-                    statusBadge(for: step)
+                    .padding(.vertical, 4)
+                    .tag(step)
                 }
-                .padding(.vertical, 4)
-                .tag(step)
+                .listStyle(.sidebar)
+
+                Divider()
+
+                Button {
+                    vm.selectedStep = .archives
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: WizardStep.archives.systemImage)
+                            .foregroundStyle(vm.selectedStep == .archives ? Color.accentColor : iconColor(for: .archives))
+                            .frame(width: 18)
+                        Text(WizardStep.archives.title)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        statusBadge(for: .archives)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        vm.selectedStep == .archives
+                            ? Color.accentColor.opacity(0.16)
+                            : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
             }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 225, ideal: 250, max: 290)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 235)
         } detail: {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // Unified body header (replaces macOS toolbar title bar cleanly)
-                    HStack(alignment: .top, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(vm.selectedStep.title)
-                                .font(.title.bold())
-                            Text(vm.selectedStep.pageDescription)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 16)
-                        HStack(spacing: 10) {
-                            if vm.isBusy || vm.isRunningSync {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                            Button {
-                                Task { await vm.refreshAll() }
-                            } label: {
-                                Label("刷新", systemImage: "arrow.clockwise")
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(vm.isRunningSync)
-                        }
-                        .padding(.top, 4)
-                    }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("page-top")
 
-                    if let pending = vm.report?.pendingRecoveryCount, pending > 0 {
-                        HStack(spacing: 12) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                                .font(.title3)
-                            Text("上次中途停下时，还有 \(pending) 张照片的「收藏」红心没来得及还原，点右边按钮先帮你恢复原样。")
-                                .font(.callout)
-                            Spacer()
-                            Button("立刻还原") {
-                                Task { await vm.recoverPendingBatch() }
+                        // Compact title bar with inline ? help popover
+                        HStack(alignment: .center, spacing: 12) {
+                            HStack(spacing: 6) {
+                                Text(vm.selectedStep.title)
+                                    .font(.title2.bold())
+
+                                Button {
+                                    showHelpPopover.toggle()
+                                } label: {
+                                    Image(systemName: "questionmark.circle")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("查看说明与示意图")
+                                .popover(isPresented: $showHelpPopover, arrowEdge: .bottom) {
+                                    PageHelpPopover(step: vm.selectedStep)
+                                        .environmentObject(vm)
+                                }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .disabled(vm.isRunningSync)
+
+                            Spacer(minLength: 12)
+
+                            HStack(spacing: 8) {
+                                if vm.isBusy || vm.isRunningSync {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
+                                SettingsLink {
+                                    Label("设置", systemImage: "gearshape")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button {
+                                    Task { await vm.refreshAll() }
+                                } label: {
+                                    Label("刷新", systemImage: "arrow.clockwise")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(vm.isRunningSync)
+                            }
                         }
-                        .padding(14)
-                        .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke(Color.orange.opacity(0.28), lineWidth: 1)
-                        )
-                    }
 
-                    if let err = vm.bannerError {
-                        InlineBanner(kind: .error, text: err) { vm.bannerError = nil }
-                    } else if let ok = vm.bannerSuccess {
-                        InlineBanner(kind: .success, text: ok) { vm.bannerSuccess = nil }
-                    }
+                        if let pending = vm.report?.pendingRecoveryCount, pending > 0 {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("有 \(pending) 张照片的收藏状态未还原")
+                                    .font(.callout)
+                                Spacer()
+                                Button("立刻还原") {
+                                    Task { await vm.recoverPendingBatch() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                                .disabled(vm.isRunningSync)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(Color.orange.opacity(0.28), lineWidth: 1)
+                            )
+                        }
 
-                    switch vm.selectedStep {
-                    case .environment:
-                        Step0EnvironmentView()
-                    case .diagnosis:
-                        Step1DiagnosisView()
-                    case .safetyGate:
-                        Step2SafetyGateView()
-                    case .execution:
-                        Step3ExecutionView()
-                    case .verification:
-                        Step4VerificationView()
+                        if let err = vm.bannerError {
+                            InlineBanner(kind: .error, text: err) { vm.bannerError = nil }
+                        } else if let ok = vm.bannerSuccess {
+                            InlineBanner(kind: .success, text: ok) { vm.bannerSuccess = nil }
+                        }
+
+                        switch vm.selectedStep {
+                        case .environment:
+                            Step0EnvironmentView()
+                        case .diagnosis:
+                            Step1DiagnosisView()
+                        case .safetyGate:
+                            Step2SafetyGateView()
+                        case .execution:
+                            Step3ExecutionView()
+                        case .verification:
+                            Step4VerificationView()
+                        case .archives:
+                            ArchivesView()
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 20)
+                    .padding(.bottom, 28)
+                    .frame(maxWidth: 820, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(Color(nsColor: .windowBackgroundColor))
+                .onChange(of: vm.selectedStep) { _, _ in
+                    showHelpPopover = false
+                    proxy.scrollTo("page-top", anchor: .top)
+                }
+                .onChange(of: vm.scrollTarget) { _, target in
+                    guard let target else { return }
+                    let anchor: UnitPoint = target.id == "page-top" ? .top : .center
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        proxy.scrollTo(target.id, anchor: anchor)
                     }
                 }
-                .padding(.horizontal, 28)
-                .padding(.top, 26)
-                .padding(.bottom, 32)
-                .frame(maxWidth: 860, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(Color(nsColor: .windowBackgroundColor))
         }
     }
 
@@ -118,7 +191,9 @@ struct ContentView: View {
         case .execution:
             return vm.isRunningSync ? .accentColor : (vm.canUnlockFullBatch ? .green : .secondary)
         case .verification:
-            return (vm.verifiedMacQueuesZero && vm.verifiedIPhoneDateAdded && vm.verifiedWeChatRecents && vm.verifiedDouyinRecents) ? .green : .secondary
+            return vm.isAllVerificationConfirmed ? .green : (vm.isMacAutoVerificationPassed ? .accentColor : .secondary)
+        case .archives:
+            return vm.archives.isEmpty ? .secondary : .accentColor
         }
     }
 
@@ -142,8 +217,17 @@ struct ContentView: View {
                 ProgressView().controlSize(.mini)
             }
         case .verification:
-            if vm.verifiedMacQueuesZero && vm.verifiedIPhoneDateAdded && vm.verifiedWeChatRecents && vm.verifiedDouyinRecents {
+            if vm.isAllVerificationConfirmed {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+        case .archives:
+            if !vm.archives.isEmpty {
+                Text("\(vm.archives.count)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
             }
         }
     }
@@ -159,26 +243,23 @@ struct InlineBanner: View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: kind == .error ? "xmark.octagon.fill" : "checkmark.circle.fill")
                 .foregroundStyle(kind == .error ? .red : .green)
-                .font(.title3)
             Text(text)
                 .font(.callout)
                 .textSelection(.enabled)
             Spacer()
-            Button {
-                onDismiss()
-            } label: {
+            Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("关闭提示")
+            .accessibilityLabel("关闭")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background((kind == .error ? Color.red : Color.green).opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background((kind == .error ? Color.red : Color.green).opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: 10)
                 .stroke((kind == .error ? Color.red : Color.green).opacity(0.24), lineWidth: 1)
         )
     }

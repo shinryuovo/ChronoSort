@@ -5,24 +5,23 @@ struct Step0EnvironmentView: View {
     @EnvironmentObject private var vm: AppViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             GroupBox {
                 VStack(spacing: 0) {
                     CheckRow(
                         title: "完全磁盘访问权限",
-                        detail: vm.hasFullDiskAccess
-                            ? "已开启，可以读取系统相册数据"
-                            : "用来查看相册里的日期记录。打开系统设置后，把「归序」勾选上再点右上角刷新",
+                        detail: vm.hasFullDiskAccess ? "已开启" : "需在系统设置中勾选「归序」后刷新",
                         ok: vm.hasFullDiskAccess
                     ) {
                         if !vm.hasFullDiskAccess {
-                            Button("打开系统设置") { vm.openSystemSettingsFullDiskAccess() }
+                            Button("打开设置") { vm.openSystemSettingsFullDiskAccess() }
+                                .controlSize(.small)
                         }
                     }
                     Divider()
 
                     CheckRow(
-                        title: "「照片」访问权限",
+                        title: "「照片」完全访问",
                         detail: photosAuthDescription,
                         ok: vm.photosAuth == .authorized
                     ) {
@@ -31,47 +30,56 @@ struct Step0EnvironmentView: View {
                                 Task { await vm.requestPhotosAuthorization() }
                             }
                             .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         } else if vm.photosAuth != .authorized {
-                            Button("打开系统设置") { vm.openSystemSettingsPhotos() }
+                            Button("打开设置") { vm.openSystemSettingsPhotos() }
+                                .controlSize(.small)
                         }
                     }
                     Divider()
 
                     CheckRow(
-                        title: "Mac 已开启 iCloud 照片",
-                        detail: vm.hasCloudDB
-                            ? "已检测到 iCloud 照片同步记录（本工具只查看，绝不改写同步缓存）"
-                            : "没找到 iCloud 同步记录，请先在 Mac「照片 → 设置 → iCloud」里打开 iCloud 照片",
+                        title: "iCloud 照片",
+                        detail: vm.hasCloudDB ? "已检测到云端同步记录" : "需在「照片 → 设置 → iCloud」开启",
                         ok: vm.hasCloudDB
                     )
                     Divider()
 
                     CheckRow(
-                        title: "相册数据库状态",
+                        title: "图库数据库",
                         detail: schemaAndIntegrityDetail,
                         ok: (vm.report?.schemaCompatible ?? false) && vm.report?.quickCheckResult == "ok"
                     )
                     Divider()
 
                     CheckRow(
-                        title: "Mac「照片」App 状态",
-                        detail: vm.isPhotosAppRunning
-                            ? "现在开着。改本地日期前需要先关掉它；开始同步到 iCloud 时再打开"
-                            : "现在是关闭状态，可以安全修改本地日期",
+                        title: "系统照片图库一致",
+                        detail: vm.isLibraryMatchingSystemLibrary
+                            ? "一致"
+                            : "与系统照片图库不一致，请在设置（⌘,）中更改",
+                        ok: vm.isLibraryMatchingSystemLibrary
+                    )
+                    Divider()
+
+                    CheckRow(
+                        title: "Mac「照片」App",
+                        detail: vm.isPhotosAppRunning ? "运行中（改本地前需退出）" : "已关闭（可改本地）",
                         ok: true,
                         neutral: true
                     ) {
                         if vm.isPhotosAppRunning {
-                            Button("退出照片 App") { vm.quitPhotosAppGracefully() }
+                            Button("退出照片") { vm.quitPhotosAppGracefully() }
+                                .controlSize(.small)
                         } else {
-                            Button("打开照片 App") { vm.openPhotosApp() }
+                            Button("打开照片") { vm.openPhotosApp() }
+                                .controlSize(.small)
                         }
                     }
                 }
             }
 
             HStack {
-                Text("图库位置：\(vm.libraryPath)")
+                Text(vm.libraryPath)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -88,19 +96,19 @@ struct Step0EnvironmentView: View {
 
     private var photosAuthDescription: String {
         switch vm.photosAuth {
-        case .authorized: return "已开启完整访问，可以替你安全切换并还原收藏"
-        case .limited: return "现在只开了部分访问，请在系统设置里改成「完全访问」"
-        case .notDetermined: return "用来触发 iCloud 同步，点右边按钮弹出系统授权框"
-        case .denied, .restricted: return "之前被拒绝了，请去系统设置里重新打开"
+        case .authorized: return "已授权"
+        case .limited: return "当前为部分访问，请改为「完全访问」"
+        case .notDetermined: return "未授权"
+        case .denied, .restricted: return "已拒绝，请在系统设置开启"
         }
     }
 
     private var schemaAndIntegrityDetail: String {
-        guard let report = vm.report else { return "开启磁盘权限后会自动检查" }
+        guard let report = vm.report else { return "等待磁盘权限" }
         if report.schemaCompatible && report.quickCheckResult == "ok" {
-            return "数据库完整且兼容当前 macOS 版本"
+            return "结构兼容 · 完整"
         }
-        return "检测结果：\(report.schemaCompatible ? "结构兼容" : "版本结构不兼容")（自检：\(report.quickCheckResult)）"
+        return "\(report.schemaCompatible ? "兼容" : "不兼容") · 自检：\(report.quickCheckResult)"
     }
 }
 
@@ -126,17 +134,17 @@ private struct CheckRow<Action: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: neutral ? "info.circle.fill" : (ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill"))
-                .font(.title3)
                 .foregroundStyle(neutral ? Color.accentColor : (ok ? Color.green : Color.orange))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body.weight(.medium))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.callout.weight(.medium))
                 Text(detail).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             action()
         }
-        .padding(14)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }

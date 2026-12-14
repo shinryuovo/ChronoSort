@@ -1,265 +1,637 @@
 import PhotosSortCore
 import SwiftUI
 
+private enum ExecutionStage: Equatable {
+    case needsEnvironment
+    case needsPhotosAuth
+    case needsLibraryMatch
+    case needsSafetyGate
+    case alreadySorted
+    case syncing
+    case waitingCloudQueuesForLocalWrite
+    case phaseA_NoProbe
+    case phaseA_QuitPhotos
+    case phaseA_AlignProbe
+    case phaseA_OpenPhotos
+    case phaseA_SyncProbe
+    case phaseA_VerifyOnIPhone
+    case phaseB_QuitPhotos
+    case phaseB_AlignAll
+    case phaseB_OpenPhotos
+    case phaseB_SyncRemaining
+    case completed
+
+    var scrollAnchorID: String {
+        switch self {
+        case .syncing:
+            return "exec-sync"
+        case .waitingCloudQueuesForLocalWrite:
+            return "exec-queue"
+        case .phaseA_NoProbe:
+            return "exec-phase-a"
+        case .phaseA_QuitPhotos, .phaseA_AlignProbe:
+            return "exec-a-1"
+        case .phaseA_OpenPhotos:
+            return "exec-a-2"
+        case .phaseA_SyncProbe:
+            return "exec-a-3"
+        case .phaseA_VerifyOnIPhone:
+            return "exec-a-4"
+        case .phaseB_QuitPhotos, .phaseB_AlignAll:
+            return "exec-b-1"
+        case .phaseB_OpenPhotos, .phaseB_SyncRemaining:
+            return "exec-b-2"
+        default:
+            return "page-top"
+        }
+    }
+}
+
 struct Step3ExecutionView: View {
     @EnvironmentObject private var vm: AppViewModel
     @State private var confirmAllAlignAlert = false
+    @State private var showPhotoPicker = false
+    @State private var previewAsset: AssetRow?
+    @State private var probeMetadata: AssetPreviewMetadata?
+    @State private var expandDonePhaseA = false
+    @State private var showLogs = false
+
+    private var currentStage: ExecutionStage {
+        if vm.isRunningSync { return .syncing }
+        if !vm.isEnvironmentReadyForRead { return .needsEnvironment }
+        if vm.photosAuth != .authorized { return .needsPhotosAuth }
+        if !vm.isLibraryMatchingSystemLibrary { return .needsLibraryMatch }
+        if vm.isLibraryAlreadySorted && vm.activeProbeAsset == nil { return .alreadySorted }
+        if !vm.isSafetyGatePassed { return .needsSafetyGate }
+
+        if !vm.probeVerifiedOnIPhone {
+            guard vm.selectedProbeAsset != nil else { return .phaseA_NoProbe }
+            if !vm.isSelectedProbeLocallyAligned {
+                if vm.hasPendingCloudQueues { return .waitingCloudQueuesForLocalWrite }
+                return vm.isPhotosAppRunning ? .phaseA_QuitPhotos : .phaseA_AlignProbe
+            }
+            if !vm.isSelectedProbeCloudSynced {
+                return vm.isPhotosAppRunning ? .phaseA_SyncProbe : .phaseA_OpenPhotos
+            }
+            return .phaseA_VerifyOnIPhone
+        }
+
+        let localRemaining = vm.report?.localMisalignedCount ?? 0
+        let cloudRemaining = vm.report?.cloudCacheMismatchedCount ?? 0
+        if localRemaining > 0 {
+            if vm.hasPendingCloudQueues { return .waitingCloudQueuesForLocalWrite }
+            return vm.isPhotosAppRunning ? .phaseB_QuitPhotos : .phaseB_AlignAll
+        }
+        if cloudRemaining > 0 {
+            return vm.isPhotosAppRunning ? .phaseB_SyncRemaining : .phaseB_OpenPhotos
+        }
+        return .completed
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            if vm.isLibraryAlreadySorted && vm.activeProbeAsset == nil {
-                HStack(spacing: 14) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("所有照片都已经整理好了")
-                            .font(.headline)
-                        Text("本地添加时间和 iCloud 同步记录目前都已跟拍摄时间一致，不需要重复执行修复。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("去确认效果") {
-                        vm.selectedStep = .verification
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding(16)
-                .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.green.opacity(0.24), lineWidth: 1)
-                )
+        VStack(alignment: .leading, spacing: 14) {
+            if let blocker = blockingContent {
+                blocker
             } else {
-                // Phase A: Single-Photo Trial
-                GroupBox("第一步：先拿 1 张老照片试一试") {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if let probe = vm.selectedProbeAsset {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("试修照片：实际拍于 \(CoreDataTime.formatLocal(probe.dateCreated))")
-                                        .font(.callout.monospacedDigit().weight(.semibold))
-                                    Text("原本错排在 \(CoreDataTime.formatLocal(probe.dateAdded))（差了约 \(probe.dayDifference) 天）")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if !vm.probeAligned {
-                                    Button("换一张") { vm.selectedStep = .diagnosis }
-                                        .disabled(vm.isRunningSync)
-                                } else {
-                                    Label("本地已改好", systemImage: "checkmark.circle.fill")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.green)
-                                }
-                            }
-                        } else {
-                            Text("当前没有待试修的错位照片。")
-                                .foregroundStyle(.secondary)
-                        }
+                if vm.hasPendingCloudQueues && !vm.isRunningSync {
+                    queueWaitBar
+                        .id("exec-queue")
+                }
 
-                        Divider()
-
-                        StepActionRow(
-                            number: "1",
-                            title: "改好这张照片在 Mac 上的添加时间",
-                            subtitle: vm.isPhotosAppRunning
-                                ? "需要先关掉 Mac 上的「照片」App 才能修改"
-                                : "「照片」App 已关闭，可以直接点右边修改",
-                            done: vm.probeAligned
-                        ) {
-                            if vm.isPhotosAppRunning && !vm.probeAligned {
-                                Button("先退出照片 App") { vm.quitPhotosAppGracefully() }
-                                    .disabled(vm.isRunningSync)
-                            } else {
-                                Button(vm.probeAligned ? "已修改" : "修改这张照片") {
-                                    Task { await vm.alignSelectedProbe() }
-                                }
-                                .disabled(!vm.isSafetyGatePassed || vm.isRunningSync || vm.selectedProbeAsset == nil || vm.probeAligned)
-                            }
+                if vm.isRunningSync {
+                    if let update = vm.liveUpdate {
+                        LiveSyncPipelineView(
+                            update: update,
+                            isRunning: true,
+                            isPauseRequested: vm.isPauseRequested,
+                            photosAuth: vm.photosAuth,
+                            onPause: { vm.requestSafePause() }
+                        )
+                        .id("exec-sync")
+                    } else {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("正在准备同步…").font(.callout)
                         }
-
-                        StepActionRow(
-                            number: "2",
-                            title: "重新打开 Mac 上的「照片」App",
-                            subtitle: vm.isPhotosAppRunning
-                                ? "「照片」App 已打开，可以继续第 3 步"
-                                : "需要让「照片」App 运行着，才能把改动同步到 iCloud",
-                            done: vm.probeAligned && vm.isPhotosAppRunning
-                        ) {
-                            Button(vm.isPhotosAppRunning ? "已打开" : "打开照片 App") {
-                                vm.openPhotosApp()
-                            }
-                            .disabled(vm.isPhotosAppRunning || vm.isRunningSync)
-                        }
-
-                        StepActionRow(
-                            number: "3",
-                            title: "把这张照片的新时间推上 iCloud（会自动还原红心）",
-                            subtitle: "临时切换一次收藏红心让系统触发上传，确认传上去了再自动恢复原样",
-                            done: vm.probeSyncedOnMac
-                        ) {
-                            Button(vm.probeSyncedOnMac ? "已同步" : "同步这张照片") {
-                                Task { await vm.syncSelectedProbe() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(
-                                !vm.isSafetyGatePassed
-                                    || vm.isRunningSync
-                                    || vm.selectedProbeAsset == nil
-                                    || !vm.probeAligned
-                                    || !vm.isPhotosAppRunning
-                                    || vm.photosAuth != .authorized
-                            )
-                        }
-
-                        // Crucial iPhone refresh tip
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "iphone.radiowaves.left.and.right")
-                                .foregroundStyle(Color.accentColor)
-                                .font(.title3)
-                            Text("去 iPhone 看效果的小技巧：手机刚显示「刚刚已同步」那几分钟，照片 App 里可能还停在旧画面。别急，等两三分钟后把手机上的「照片」App 从后台划掉再重新打开，排序切到「添加日期」就能看到它归位了。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(10)
-                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-
-                        Toggle(isOn: $vm.probeVerifiedOnIPhone) {
-                            Text("我已经在 iPhone「添加日期」里看到这张照片回到正确日期了，解锁批量修复")
-                                .font(.callout.weight(.medium))
-                        }
-                        .disabled(!vm.isSafetyGatePassed)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                        .id("exec-sync")
                     }
-                    .padding(10)
                 }
 
-                // Phase B: Batch Fix
-                GroupBox("第二步：批量修完剩下的照片") {
-                    VStack(alignment: .leading, spacing: 14) {
-                        StepActionRow(
-                            number: "1",
-                            title: "改好剩下所有错位照片的本地时间（当前还剩 \(vm.report?.localMisalignedCount ?? 0) 张）",
-                            subtitle: vm.isPhotosAppRunning
-                                ? "这一步同样需要先关掉 Mac 上的「照片」App"
-                                : "「照片」App 已关闭，点右边即可一次改完本地时间",
-                            done: (vm.report?.localMisalignedCount ?? 0) == 0
-                        ) {
-                            if vm.isPhotosAppRunning && (vm.report?.localMisalignedCount ?? 0) > 0 {
-                                Button("退出照片 App") { vm.quitPhotosAppGracefully() }
-                                    .disabled(!vm.canUnlockFullBatch || vm.isRunningSync)
-                            } else {
-                                Button("修改全部剩余照片") {
-                                    confirmAllAlignAlert = true
-                                }
-                                .disabled(!vm.canUnlockFullBatch || vm.isRunningSync || (vm.report?.localMisalignedCount ?? 0) == 0)
-                            }
-                        }
+                phaseACard
+                    .id("exec-phase-a")
 
-                        StepActionRow(
-                            number: "2",
-                            title: "分批同步到 iCloud（每批 \(vm.batchSize) 张，逐批还原红心）",
-                            subtitle: vm.isPhotosAppRunning
-                                ? "建议先试 20 张看速度，稳定后再点「同步全部剩余」"
-                                : "请先打开 Mac 上的「照片」App 再开始同步",
-                            done: (vm.report?.cloudCacheMismatchedCount ?? 0) == 0
-                        ) {
-                            HStack(spacing: 8) {
-                                if !vm.isPhotosAppRunning {
-                                    Button("打开照片 App") { vm.openPhotosApp() }
-                                        .disabled(!vm.canUnlockFullBatch || vm.isRunningSync)
-                                } else {
-                                    Button("先试 20 张") {
-                                        Task { await vm.runPilotBatch() }
-                                    }
-                                    .disabled(!vm.canUnlockFullBatch || vm.isRunningSync || (vm.report?.cloudCacheMismatchedCount ?? 0) == 0)
+                phaseBCard
+                    .id("exec-phase-b")
 
-                                    Button("同步全部剩余") {
-                                        Task { await vm.runAllRemainingSync() }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .disabled(!vm.canUnlockFullBatch || vm.isRunningSync || (vm.report?.cloudCacheMismatchedCount ?? 0) == 0)
-                                }
-
-                                if vm.isRunningSync {
-                                    Button(vm.isPauseRequested ? "等本批还原后停下…" : "安全暂停") {
-                                        vm.requestSafePause()
-                                    }
-                                    .tint(.orange)
-                                    .disabled(vm.isPauseRequested)
-                                }
-                            }
-                        }
-
-                        if let update = vm.liveUpdate {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if update.totalTarget > 0 {
-                                    ProgressView(
-                                        value: Double(update.totalProcessed),
-                                        total: Double(update.totalTarget)
-                                    )
-                                } else {
-                                    ProgressView()
-                                }
-                                HStack {
-                                    Text(update.message)
-                                        .font(.callout.monospacedDigit())
-                                    Spacer()
-                                    Text("待上传队列：\(update.pushQueueCount)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(10)
-                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                    .padding(10)
-                }
-                .opacity(vm.canUnlockFullBatch ? 1.0 : 0.6)
-            }
-
-            GroupBox("运行记录") {
-                if vm.logs.isEmpty {
-                    Text("还没有操作记录")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(10)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(vm.logs.reversed()) { line in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(line.timestamp)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    Text(line.text)
-                                        .font(.caption)
-                                        .foregroundStyle(color(for: line.level))
-                                }
-                            }
-                        }
-                        .padding(8)
-                    }
-                    .frame(height: 130)
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("下一步：确认效果") {
-                    vm.selectedStep = .verification
-                }
+                logsDisclosure
             }
         }
-        .alert("确认修改剩下全部照片的本地时间？", isPresented: $confirmAllAlignAlert) {
+        .onAppear {
+            let anchor = currentStage.scrollAnchorID
+            if anchor != "page-top" {
+                vm.scrollTo(anchor)
+            }
+        }
+        .onChange(of: currentStage) { _, newStage in
+            vm.scrollTo(newStage.scrollAnchorID)
+        }
+        .sheet(isPresented: $showPhotoPicker) {
+            ProbePhotoPickerSheet()
+                .environmentObject(vm)
+        }
+        .sheet(item: $previewAsset) { asset in
+            PhotoQuickPreviewSheet(
+                asset: asset,
+                wrongAddedDate: vm.displayWrongAddedDate(for: asset),
+                photosAuth: vm.photosAuth
+            )
+        }
+        .alert("修改剩余 \(vm.report?.localMisalignedCount ?? 0) 张本地时间？", isPresented: $confirmAllAlignAlert) {
             Button("取消", role: .cancel) {}
             Button("确认修改", role: .destructive) {
                 Task { await vm.alignAllRemaining() }
             }
         } message: {
-            Text("这会把剩下的 \(vm.report?.localMisalignedCount ?? 0) 张错位照片的本地添加日期改成它们的实际拍摄时间。请确认 Mac「照片」App 已经关掉，且备份都在。")
+            Text("修改前将自动存档，可在「存档恢复」撤回。请确认「照片」已退出且队列归零。")
+        }
+    }
+
+    // MARK: - Blocking / Completed States
+
+    private var blockingContent: AnyView? {
+        switch currentStage {
+        case .needsEnvironment:
+            return AnyView(
+                StatusActionCard(
+                    icon: "lock.shield",
+                    color: .orange,
+                    title: "未完成权限检查",
+                    subtitle: "需先授予完全磁盘访问权限并检测到 iCloud 照片"
+                ) {
+                    Button("前往权限检查") { vm.selectedStep = .environment }
+                        .buttonStyle(.borderedProminent)
+                }
+            )
+
+        case .needsPhotosAuth:
+            return AnyView(
+                StatusActionCard(
+                    icon: "photo.badge.exclamationmark",
+                    color: .orange,
+                    title: "需要「照片」完全访问权限",
+                    subtitle: "用于读取缩略图及触发 iCloud 同步"
+                ) {
+                    if vm.photosAuth == .notDetermined {
+                        Button("允许访问") { Task { await vm.requestPhotosAuthorization() } }
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("打开系统设置") { vm.openSystemSettingsPhotos() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+            )
+
+        case .needsLibraryMatch:
+            return AnyView(
+                StatusActionCard(
+                    icon: "externaldrive.badge.exclamationmark",
+                    color: .red,
+                    title: "图库与系统照片图库不一致",
+                    subtitle: "请在设置（⌘,）中切回系统照片图库"
+                ) {
+                    Button("查看权限检查") { vm.selectedStep = .environment }
+                        .buttonStyle(.borderedProminent)
+                }
+            )
+
+        case .needsSafetyGate:
+            let checked = [vm.confirmedOfflineBackup, vm.confirmedNotJustSQLite, vm.confirmedUnofficialRisk].filter { $0 }.count
+            return AnyView(
+                StatusActionCard(
+                    icon: "checklist",
+                    color: .orange,
+                    title: "请先完成备份确认（\(checked)/3）",
+                    subtitle: "勾选全部 3 项后解锁修复"
+                ) {
+                    Button("前往备份确认") { vm.selectedStep = .safetyGate }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                }
+            )
+
+        case .alreadySorted, .completed:
+            return AnyView(
+                StatusActionCard(
+                    icon: "checkmark.seal.fill",
+                    color: .green,
+                    title: "全部照片已对齐并同步",
+                    subtitle: "可在手机「照片」、微信、抖音中核对效果"
+                ) {
+                    Button("前往确认效果") { vm.selectedStep = .verification }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                }
+            )
+
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Queue Wait Bar
+
+    private var queueWaitBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .foregroundStyle(.orange)
+            Text("iCloud 队列尚有 \(vm.report?.queues.total ?? 0) 项，等待归零后再改本地时间")
+                .font(.callout)
+            Spacer()
+            if !vm.isPhotosAppRunning {
+                Button("打开照片") { vm.openPhotosApp() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            Button("刷新") { Task { await vm.refreshAll() } }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.orange.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Phase 1: Single-Photo Trial
+
+    private var phaseACard: some View {
+        let step1Done = vm.isSelectedProbeLocallyAligned
+        let step2Done = step1Done && (vm.isPhotosAppRunning || vm.isSelectedProbeCloudSynced)
+        let step3Done = vm.isSelectedProbeCloudSynced
+        let step4Done = vm.probeVerifiedOnIPhone
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: step4Done ? "checkmark.circle.fill" : "1.circle.fill")
+                        .foregroundStyle(step4Done ? .green : Color.accentColor)
+                    Text("单张试修")
+                        .font(.headline)
+                    if step4Done {
+                        Text("已确认归位")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.green)
+                    }
+                    Spacer()
+                    if step4Done {
+                        Button(expandDonePhaseA ? "收起" : "展开") {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                expandDonePhaseA.toggle()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !step4Done || expandDonePhaseA {
+                    if let probe = vm.selectedProbeAsset {
+                        compactProbeBar(probe: probe)
+                    } else {
+                        HStack {
+                            Text("未选择试修照片")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("选择照片") { showPhotoPicker = true }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        }
+                        .padding(8)
+                        .background(Color(nsColor: .windowBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    let a1Active = currentStage == .phaseA_QuitPhotos || currentStage == .phaseA_AlignProbe
+                    ExecStepRow(
+                        number: "1",
+                        title: "修改本地时间",
+                        subtitle: step1Done ? "已对齐（已自动存档）" : (vm.isPhotosAppRunning ? "需先退出「照片」" : "「照片」已关闭"),
+                        state: step1Done ? .done : (a1Active ? .active : .upcoming)
+                    ) {
+                        if step1Done {
+                            DoneTag("已完成")
+                        } else if vm.isPhotosAppRunning {
+                            actionButton("退出照片 App", prominent: a1Active) {
+                                vm.quitPhotosAppGracefully()
+                            }
+                            .disabled(vm.isRunningSync)
+                        } else {
+                            actionButton("修改此照片", prominent: a1Active) {
+                                Task { await vm.alignSelectedProbe() }
+                            }
+                            .disabled(
+                                vm.isBusy
+                                    || vm.isRunningSync
+                                    || vm.selectedProbeAsset == nil
+                                    || vm.hasPendingCloudQueues
+                                    || !vm.isLibraryMatchingSystemLibrary
+                            )
+                        }
+                    }
+                    .id("exec-a-1")
+
+                    let a2Active = currentStage == .phaseA_OpenPhotos
+                    ExecStepRow(
+                        number: "2",
+                        title: "打开「照片」App",
+                        subtitle: step2Done ? "运行中" : "需打开以触发 iCloud 同步",
+                        state: step2Done ? .done : (a2Active ? .active : .upcoming)
+                    ) {
+                        if step2Done {
+                            DoneTag("已打开")
+                        } else {
+                            actionButton("打开照片 App", prominent: a2Active) {
+                                vm.openPhotosApp()
+                            }
+                            .disabled(vm.isPhotosAppRunning || vm.isRunningSync)
+                        }
+                    }
+                    .id("exec-a-2")
+
+                    let a3Active = currentStage == .phaseA_SyncProbe || (currentStage == .syncing && !vm.canUnlockFullBatch)
+                    ExecStepRow(
+                        number: "3",
+                        title: "同步到 iCloud",
+                        subtitle: step3Done ? "已同步并还原收藏" : "切换并自动还原收藏以推送",
+                        state: step3Done ? .done : (a3Active ? .active : .upcoming)
+                    ) {
+                        if step3Done {
+                            DoneTag("已同步")
+                        } else {
+                            actionButton("同步此照片", prominent: a3Active) {
+                                Task { await vm.syncSelectedProbe() }
+                            }
+                            .disabled(
+                                vm.isBusy
+                                    || vm.isRunningSync
+                                    || vm.selectedProbeAsset == nil
+                                    || !step1Done
+                                    || !vm.isPhotosAppRunning
+                                    || vm.photosAuth != .authorized
+                            )
+                        }
+                    }
+                    .id("exec-a-3")
+
+                    let a4Active = currentStage == .phaseA_VerifyOnIPhone
+                    let targetMonth = formatYearMonth(vm.selectedProbeAsset?.dateCreated)
+                    ExecStepRow(
+                        number: "4",
+                        title: "手机确认归位",
+                        subtitle: "重启手机「照片」→ 按「添加日期」核对 \(targetMonth)",
+                        state: step4Done ? .done : (a4Active ? .active : .upcoming)
+                    ) {
+                        if a4Active && !step4Done {
+                            Button("确认已归位") {
+                                vm.probeVerifiedOnIPhone = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.small)
+                        } else {
+                            Toggle("已确认", isOn: $vm.probeVerifiedOnIPhone)
+                                .toggleStyle(.checkbox)
+                                .disabled(!vm.isSafetyGatePassed)
+                        }
+                    }
+                    .id("exec-a-4")
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private func compactProbeBar(probe: AssetRow) -> some View {
+        let wrongAdded = vm.displayWrongAddedDate(for: probe)
+        return HStack(spacing: 10) {
+            PhotoThumbnailView(
+                uuid: probe.uuid,
+                photosAuth: vm.photosAuth,
+                size: CGSize(width: 48, height: 48),
+                cornerRadius: 8,
+                isFavorite: probe.favorite == 1,
+                onMetadataLoaded: { probeMetadata = $0 },
+                onTap: { previewAsset = probe }
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(resolveDisplayFilename(asset: probe, metadata: probeMetadata))
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                HStack(spacing: 6) {
+                    Text(formatShortDay(wrongAdded))
+                        .foregroundStyle(.orange)
+                    Image(systemName: "arrow.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(formatShortDay(probe.dateCreated))
+                        .foregroundStyle(.green)
+                    Text("· 差 \(probe.formattedTimeDifference)")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption.monospacedDigit())
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Button("大图") { previewAsset = probe }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                if !vm.isSelectedProbeLocallyAligned {
+                    Button("换一张") { showPhotoPicker = true }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(vm.isRunningSync)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Phase 2: Batch Fix
+
+    private var phaseBCard: some View {
+        let localRemaining = vm.report?.localMisalignedCount ?? 0
+        let cloudRemaining = vm.report?.cloudCacheMismatchedCount ?? 0
+        let unlocked = vm.canUnlockFullBatch
+        let step1Done = localRemaining == 0
+        let step2Done = localRemaining == 0 && cloudRemaining == 0
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: step2Done ? "checkmark.circle.fill" : (unlocked ? "2.circle.fill" : "lock.fill"))
+                        .foregroundStyle(step2Done ? .green : (unlocked ? Color.accentColor : .secondary))
+                    Text("批量修复")
+                        .font(.headline)
+                        .foregroundStyle(unlocked ? .primary : .secondary)
+                    Spacer()
+                    if !unlocked {
+                        Text("完成单张试修后解锁")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("本地待改 \(localRemaining) · 待同步 \(cloudRemaining)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if unlocked {
+                    let upcoming = vm.upcomingBatchIssueItems
+                    if !upcoming.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(upcoming) { item in
+                                    PhotoThumbnailView(
+                                        uuid: item.asset.uuid,
+                                        photosAuth: vm.photosAuth,
+                                        size: CGSize(width: 44, height: 44),
+                                        cornerRadius: 6,
+                                        isFavorite: item.asset.favorite == 1,
+                                        highlightBorderColor: item.localMisaligned ? .orange.opacity(0.7) : .blue.opacity(0.7),
+                                        onTap: { previewAsset = item.asset }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    let b1Active = currentStage == .phaseB_QuitPhotos || currentStage == .phaseB_AlignAll
+                    ExecStepRow(
+                        number: "1",
+                        title: "修改剩余本地时间（\(localRemaining) 张）",
+                        subtitle: step1Done ? "全部已对齐" : (vm.isPhotosAppRunning ? "需先退出「照片」" : "修改前自动存档"),
+                        state: step1Done ? .done : (b1Active ? .active : .upcoming)
+                    ) {
+                        if step1Done {
+                            DoneTag("已完成")
+                        } else if vm.isPhotosAppRunning {
+                            actionButton("退出照片 App", prominent: b1Active) {
+                                vm.quitPhotosAppGracefully()
+                            }
+                            .disabled(vm.isRunningSync)
+                        } else {
+                            actionButton("修改全部（\(localRemaining)）", prominent: b1Active) {
+                                confirmAllAlignAlert = true
+                            }
+                            .disabled(vm.isBusy || vm.isRunningSync || vm.hasPendingCloudQueues || !vm.isLibraryMatchingSystemLibrary)
+                        }
+                    }
+                    .id("exec-b-1")
+
+                    let b2Active = currentStage == .phaseB_OpenPhotos || currentStage == .phaseB_SyncRemaining || (currentStage == .syncing && unlocked)
+                    ExecStepRow(
+                        number: "2",
+                        title: "分批同步 iCloud（\(cloudRemaining) 张，每批 \(vm.batchSize) 张）",
+                        subtitle: step2Done ? "全部已同步" : (vm.isPhotosAppRunning ? "可随时点安全暂停" : "需先打开「照片」"),
+                        state: step2Done ? .done : (b2Active ? .active : .upcoming)
+                    ) {
+                        if step2Done {
+                            DoneTag("已同步")
+                        } else if !vm.isPhotosAppRunning {
+                            actionButton("打开照片 App", prominent: b2Active) {
+                                vm.openPhotosApp()
+                            }
+                            .disabled(vm.isRunningSync)
+                        } else {
+                            HStack(spacing: 6) {
+                                if cloudRemaining > 20 {
+                                    Button("试 20 张") {
+                                        Task { await vm.runPilotBatch() }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(vm.isRunningSync || cloudRemaining == 0)
+                                }
+                                actionButton("同步全部", prominent: b2Active) {
+                                    Task { await vm.runAllRemainingSync() }
+                                }
+                                .disabled(vm.isRunningSync || cloudRemaining == 0)
+                            }
+                        }
+                    }
+                    .id("exec-b-2")
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    // MARK: - Logs
+
+    private var logsDisclosure: some View {
+        DisclosureGroup(isExpanded: $showLogs) {
+            if vm.logs.isEmpty {
+                Text("暂无记录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(vm.logs.reversed()) { line in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(line.timestamp)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Text(line.text)
+                                    .font(.caption)
+                                    .foregroundStyle(color(for: line.level))
+                            }
+                        }
+                    }
+                    .padding(8)
+                }
+                .frame(height: 120)
+                .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.top, 6)
+            }
+        } label: {
+            Text("运行日志（\(vm.logs.count)）")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Helpers
+
+    @ViewBuilder
+    private func actionButton(_ title: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+        if prominent {
+            Button(title, action: action)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        } else {
+            Button(title, action: action)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
         }
     }
 
@@ -273,35 +645,115 @@ struct Step3ExecutionView: View {
     }
 }
 
-private struct StepActionRow<Action: View>: View {
-    let number: String
+// MARK: - Compact Subviews
+
+private struct StatusActionCard<Action: View>: View {
+    let icon: String
+    let color: Color
     let title: String
     let subtitle: String
-    let done: Bool
     @ViewBuilder var action: () -> Action
 
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(done ? Color.green.opacity(0.16) : Color.accentColor.opacity(0.14))
-                    .frame(width: 26, height: 26)
-                if done {
-                    Image(systemName: "checkmark")
-                        .font(.caption.bold())
-                        .foregroundStyle(.green)
-                } else {
-                    Text(number)
-                        .font(.caption.bold().monospacedDigit())
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
+            Image(systemName: icon)
+                .font(.title2)
+                .foregroundStyle(color)
+                .frame(width: 28)
+
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.callout.weight(.medium))
+                Text(title).font(.headline)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary)
             }
+
             Spacer()
             action()
         }
+        .padding(14)
+        .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(color.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+private enum ExecRowState {
+    case done, active, upcoming
+}
+
+private struct ExecStepRow<Action: View>: View {
+    let number: String
+    let title: String
+    let subtitle: String
+    let state: ExecRowState
+    @ViewBuilder var action: () -> Action
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(circleFill)
+                    .frame(width: 22, height: 22)
+                if state == .done {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                } else {
+                    Text(number)
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(state == .active ? .white : .secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.callout.weight(state == .active ? .semibold : .regular))
+                    .foregroundStyle(state == .upcoming ? .secondary : .primary)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+            action()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(rowFill, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(state == .active ? Color.accentColor.opacity(0.4) : Color.clear, lineWidth: 1)
+        )
+    }
+
+    private var circleFill: Color {
+        switch state {
+        case .done: return .green
+        case .active: return .accentColor
+        case .upcoming: return Color.primary.opacity(0.10)
+        }
+    }
+
+    private var rowFill: Color {
+        switch state {
+        case .done: return Color.green.opacity(0.04)
+        case .active: return Color.accentColor.opacity(0.07)
+        case .upcoming: return Color.clear
+        }
+    }
+}
+
+private struct DoneTag: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.green)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.green.opacity(0.10), in: Capsule())
     }
 }

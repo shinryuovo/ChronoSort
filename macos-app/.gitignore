@@ -4,6 +4,7 @@ build/
 *.xcodeproj/
 *.xcworkspace/
 *.dmg
+*.zip
 *.app/
 .DS_Store
 *.sqlite*

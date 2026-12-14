@@ -22,7 +22,9 @@ let package = Package(
             name: "PhotosSortCore",
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
-                .linkedFramework("Photos")
+                .linkedFramework("Photos"),
+                .linkedFramework("Security"),
+                .linkedFramework("IOKit")
             ]
         ),
         .executableTarget(

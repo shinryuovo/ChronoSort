@@ -109,6 +109,14 @@ public final class SQLiteConnection {
         sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT)
     }
 
+    public static func bindDouble(_ stmt: OpaquePointer, index: Int32, value: Double?) {
+        if let value {
+            sqlite3_bind_double(stmt, index, value)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
     public static func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String? {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
               let ptr = sqlite3_column_text(stmt, index) else {
