@@ -21,5 +21,11 @@ __pycache__/
 .venv/
 venv/
 
-# macOS
+# macOS & Release artifacts
 .DS_Store
+dist/
+macos-app/.build/
+macos-app/build/
+macos-app/.swiftpm/
+*.dmg
+*.app/

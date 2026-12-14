@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+build/
+*.xcodeproj/
+*.xcworkspace/
+*.dmg
+*.app/
+.DS_Store
+*.sqlite*
+*.db*
+.state/

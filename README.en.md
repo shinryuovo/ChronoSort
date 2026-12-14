@@ -1,8 +1,14 @@
-# iCloud Photos Sort Fix
+# ChronoSort (iCloud Photos Sort Fix)
 
-[中文说明](README.md)
+[中文说明](README.md) · [Download macOS App (Releases)](https://github.com/shinryuovo/icloud-photos-sort-fix/releases)
 
 Fix out-of-order iPhone photo libraries after bulk imports or device migrations so that **iOS Photos ("Date Added")** and **third-party default photo pickers (WeChat, Douyin/TikTok, etc. "Recents")** naturally sort by true capture time — **without** relying on custom albums, re-importing photos, losing metadata, or clearing app caches.
+
+Available in two zero-dependency, 100% local forms:
+- **Native macOS SwiftUI App (`ChronoSort.app`)** — 5-step guided GUI with built-in safety gates, import-date cluster diagnostics, and safe pause. Download from [Releases](https://github.com/shinryuovo/icloud-photos-sort-fix/releases) or build from [`macos-app/`](macos-app/README.md).
+- **Python CLI** — lightweight terminal workflow documented below.
+
+> **Platform Note**: Requires a **Mac** with **iCloud Photos** enabled (macOS 14+ for the native app). Windows is not supported because iCloud for Windows has neither `Photos.sqlite` nor Apple's PhotoKit framework.
 
 ---
 
